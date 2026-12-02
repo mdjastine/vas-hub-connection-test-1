@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VAS Hub Connection Test</title>
+<meta name="robots" content="noindex">
+<style>
+  :root { --y:#ffcc00; --r:#d40511; --g:#007c39; --grey:#5c5c5c; --page:#f4f4f4; --line:#e3e3e3; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--page); color:#1a1a1a; font:16px/1.5 Arial, Helvetica, sans-serif; }
+  header { background:var(--y); padding:16px; }
+  header b { color:var(--r); font-style:italic; font-size:20px; }
+  main { max-width:640px; margin:0 auto; padding:16px; display:grid; gap:12px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:12px; padding:16px; }
+  button { font:inherit; font-weight:700; min-height:48px; padding:0 20px; border-radius:8px; border:0; background:var(--r); color:#fff; cursor:pointer; }
+  button[disabled] { opacity:.5; cursor:wait; }
+  .step { display:flex; gap:10px; align-items:baseline; padding:4px 0; }
+  .ok { color:var(--g); font-weight:700; } .bad { color:var(--r); font-weight:700; } .wait { color:var(--grey); }
+  .verdict { font-size:22px; font-weight:800; }
+  code { background:var(--page); padding:2px 6px; border-radius:4px; font-size:13px; word-break:break-all; }
+  small { color:var(--grey); }
+</style>
+</head>
+<body>
+<header><b>VAS Hub · SharePoint connection test</b></header>
+<main>
+  <div class="card">
+    <p style="margin-top:0">This page checks whether an app outside DHL can save a file to <b>your DHL OneDrive</b> after you sign in with your DHL account.</p>
+    <p>It saves one small text file in a folder called <b>VAS Hub Test</b>, reads it back, and shows the result. Your sign-in happens on Microsoft's page. This page talks only to Microsoft and sends nothing anywhere else.</p>
+    <button id="go">Sign in with DHL account and run test</button>
+  </div>
+  <div class="card" id="out" hidden></div>
+  <div class="card"><small>Test page only. It stores no data. You can delete the test file and folder from OneDrive afterwards.</small></div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3.27.0/lib/msal-browser.min.js"></script>
+<script>
+const CLIENT_ID = "PASTE_CLIENT_ID_HERE";
+const SCOPES = ["User.Read", "Files.ReadWrite"];
+const out = document.getElementById("out");
+const btn = document.getElementById("go");
+
+const KNOWN = {
+  AADSTS90094: "DHL requires an administrator to approve this app (user consent is switched off).",
+  AADSTS65001: "Permission was not granted for this app.",
+  AADSTS65004: "You declined the permission screen.",
+  AADSTS53003: "Blocked by DHL Conditional Access (only approved apps or devices allowed).",
+  AADSTS53000: "Blocked: DHL requires a compliant/managed device.",
+  AADSTS50105: "DHL only lets assigned users sign in to this app.",
+  AADSTS700016: "App not found. The client ID is wrong or the app is not set to multitenant.",
+  AADSTS50011: "Redirect address mismatch. The app registration's redirect URI does not match this page.",
+  AADSTS50020: "This account type is not allowed by the app registration.",
+};
+
+function line(text, cls) {
+  out.hidden = false;
+  const d = document.createElement("div"); d.className = "step";
+  d.innerHTML = `<span class="${cls}">${cls === "ok" ? "✓" : cls === "bad" ? "✗" : "…"}</span><span>${text}</span>`;
+  out.appendChild(d); return d;
+}
+function verdict(pass, msg) {
+  const d = document.createElement("p"); d.className = "verdict " + (pass ? "ok" : "bad");
+  d.textContent = pass ? "PASS: " + msg : "BLOCKED: " + msg;
+  out.prepend(d);
+  const tip = document.createElement("p");
+  tip.innerHTML = "<small>Take a screenshot of this box and send it to Claude.</small>";
+  out.appendChild(tip);
+}
+function explain(e) {
+  const s = String((e && (e.errorMessage || e.message)) || e);
+  const code = (s.match(/AADSTS\d+/) || [])[0];
+  return (code && KNOWN[code] ? KNOWN[code] + " " : "") + `<br><code>${(code || "") + " " + s.slice(0, 300).replace(/</g, "&lt;")}</code>`;
+}
+
+const READY = !CLIENT_ID.startsWith("PASTE");
+if (!READY) { btn.disabled = true; btn.textContent = "Not ready yet: app ID missing"; }
+
+const app = READY ? new msal.PublicClientApplication({
+  auth: { clientId: CLIENT_ID, authority: "https://login.microsoftonline.com/organizations", redirectUri: location.origin + location.pathname },
+  cache: { cacheLocation: "sessionStorage" },
+}) : null;
+
+async function graph(token, method, path, body) {
+  const r = await fetch("https://graph.microsoft.com/v1.0" + path, {
+    method, body,
+    headers: { Authorization: "Bearer " + token, ...(body ? { "Content-Type": "text/plain" } : {}) },
+  });
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  if (!r.ok) throw new Error(`HTTP ${r.status} ${(json && json.error && (json.error.code + ": " + json.error.message)) || text.slice(0, 200)}`);
+  return json ?? text;
+}
+
+async function runTest(account) {
+  out.innerHTML = ""; btn.disabled = true;
+  line(`Signed in as <b>${account.username}</b>`, "ok");
+  let token;
+  const s1 = line("Getting permission to use your OneDrive…", "wait");
+  try {
+    token = (await app.acquireTokenSilent({ scopes: SCOPES, account })).accessToken;
+    s1.innerHTML = '<span class="ok">✓</span><span>Permission granted by Microsoft</span>';
+  } catch (e) {
+    if (e instanceof msal.InteractionRequiredAuthError) { await app.acquireTokenRedirect({ scopes: SCOPES, account }); return; }
+    s1.innerHTML = '<span class="bad">✗</span><span>' + explain(e) + "</span>"; verdict(false, "Microsoft refused the permission."); btn.disabled = false; return;
+  }
+  try {
+    const me = await graph(token, "GET", "/me?$select=displayName,userPrincipalName");
+    line(`Read your profile: ${me.displayName}`, "ok");
+    const stamp = new Date().toISOString();
+    const content = `VAS Project Hub connection test\nWritten: ${stamp}\nThis file can be deleted.`;
+    const file = await graph(token, "PUT", "/me/drive/root:/VAS Hub Test/connection-test.txt:/content", content);
+    line(`Saved test file to your OneDrive: <a href="${file.webUrl}" target="_blank" rel="noopener">VAS Hub Test/connection-test.txt</a>`, "ok");
+    const back = await graph(token, "GET", "/me/drive/root:/VAS Hub Test/connection-test.txt:/content");
+    if (String(back).includes(stamp)) line("Read the file back. Contents match.", "ok");
+    else throw new Error("File read back but contents did not match.");
+    verdict(true, "DHL allows this app to read and write your OneDrive.");
+  } catch (e) {
+    line(explain(e), "bad");
+    verdict(false, "Signed in, but saving or reading the file was refused.");
+  }
+  btn.disabled = false;
+}
+
+if (READY) {
+  app.initialize().then(() => app.handleRedirectPromise()).then((res) => {
+    const account = res?.account || app.getAllAccounts()[0];
+    if (account) runTest(account);
+  }).catch((e) => {
+    line(explain(e), "bad");
+    verdict(false, "Microsoft sign-in did not complete.");
+  });
+  btn.onclick = () => { btn.disabled = true; app.loginRedirect({ scopes: SCOPES, prompt: "select_account" }); };
+}
+</script>
+</body>
+</html>
